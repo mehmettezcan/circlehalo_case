@@ -1,0 +1,188 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum MarketplaceEnum {
+  etsy
+  shopify
+  amazon
+
+  @@map("marketplace_enum")
+}
+
+enum ImportStatusEnum {
+  pending
+  success
+  failed
+  rate_limited
+
+  @@map("import_status_enum")
+}
+
+enum SyncStatusEnum {
+  pending
+  success
+  partial
+  failed
+
+  @@map("sync_status_enum")
+}
+
+enum SyncEventTypeEnum {
+  sync_started   @map("sync.started")
+  sync_completed @map("sync.completed")
+  sync_failed    @map("sync.failed")
+
+  @@map("sync_event_type_enum")
+}
+
+enum EventSourceEnum {
+  api
+  worker
+
+  @@map("event_source_enum")
+}
+
+enum DeliveryStatusEnum {
+  pending
+  success
+  failed
+
+  @@map("delivery_status_enum")
+}
+
+model Organization {
+  id                    String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name                  String
+  createdAt             DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime              @default(now()) @map("updated_at") @db.Timestamptz(6)
+  callback              OrganizationCallback?
+  stores                Store[]
+  syncEvents            SyncEvent[]
+  callbackDeliveries    CallbackDelivery[]
+
+  @@map("organizations")
+}
+
+model OrganizationCallback {
+  organizationId String       @id @map("organization_id") @db.Uuid
+  callbackUrl    String       @map("callback_url")
+  isActive       Boolean      @default(true) @map("is_active")
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime     @default(now()) @map("updated_at") @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@map("organization_callbacks")
+}
+
+model Store {
+  id                 String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId     String             @map("organization_id") @db.Uuid
+  marketplace        MarketplaceEnum
+  externalStoreId    String             @map("external_store_id")
+  isActive           Boolean            @default(true) @map("is_active")
+  storeName          String             @map("store_name")
+  accessToken        String             @map("access_token")
+  currency           String             @db.Char(3)
+  syncToken          String             @default(dbgenerated("gen_random_uuid()::text")) @unique @map("sync_token")
+  lastSyncAt         DateTime?          @map("last_sync_at") @db.Timestamptz(6)
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  organization       Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  orderImports       OrderImport[]
+  syncState          StoreSyncState?
+  syncEvents         SyncEvent[]
+  callbackDeliveries CallbackDelivery[]
+
+  @@unique([id, syncToken], map: "stores_unique_id_sync_token")
+  @@index([organizationId, marketplace, externalStoreId], map: "idx_stores_org_marketplace_external")
+  @@map("stores")
+}
+
+model OrderImport {
+  id               BigInt           @id @default(autoincrement())
+  storeId          String           @map("store_id") @db.Uuid
+  syncToken        String           @map("sync_token")
+  receipt          String
+  validationStatus ImportStatusEnum @default(pending) @map("validation_status")
+  orderId          String?          @map("order_id")
+  amount           Decimal?         @db.Decimal(14, 2)
+  currency         String?          @db.Char(3)
+  importedAtUtc    DateTime?        @map("imported_at_utc") @db.Timestamptz(6)
+  attemptCount     Int              @default(0) @map("attempt_count")
+  nextRetryAt      DateTime?        @map("next_retry_at") @db.Timestamptz(6)
+  lastErrorCode    String?          @map("last_error_code")
+  lastErrorMessage String?          @map("last_error_message")
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime         @default(now()) @map("updated_at") @db.Timestamptz(6)
+  store            Store            @relation(fields: [storeId, syncToken], references: [id, syncToken], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([storeId, receipt], map: "uq_sync_logs_store_receipt")
+  @@index([validationStatus, nextRetryAt], map: "idx_sync_logs_status_retry")
+  @@index([storeId, createdAt(sort: Desc)], map: "idx_sync_logs_store_created")
+  @@index([syncToken, createdAt(sort: Desc)], map: "idx_sync_logs_sync_token_created")
+  @@index([createdAt], map: "idx_sync_logs_created_brin", type: Brin)
+  /// db_sql/schema.sql has a partial index:
+  /// idx_sync_logs_pending_retry_only ON sync_logs(next_retry_at)
+  /// WHERE validation_status IN ('pending', 'failed', 'rate_limited')
+  @@map("sync_logs")
+}
+
+model StoreSyncState {
+  storeId            String         @id @map("store_id") @db.Uuid
+  syncToken          String         @unique @map("sync_token")
+  lastSyncAt         DateTime?      @map("last_sync_at") @db.Timestamptz(6)
+  importedOrderCount BigInt         @default(0) @map("imported_order_count")
+  syncStatus         SyncStatusEnum @default(pending) @map("sync_status")
+  updatedAt          DateTime       @default(now()) @map("updated_at") @db.Timestamptz(6)
+  store              Store          @relation(fields: [storeId, syncToken], references: [id, syncToken], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([storeId, syncToken], map: "store_sync_state_store_id_sync_token")
+  @@map("store_sync_state")
+}
+
+model SyncEvent {
+  id              BigInt             @id @default(autoincrement())
+  organizationId  String             @map("organization_id") @db.Uuid
+  storeId         String             @map("store_id") @db.Uuid
+  eventType       SyncEventTypeEnum  @map("event_type")
+  source          EventSourceEnum
+  payload         Json               @default("{}")
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  organization    Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  store           Store              @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  callbackDeliveries CallbackDelivery[]
+
+  @@index([organizationId, createdAt], map: "idx_sync_events_org_day_marketplace")
+  @@index([storeId, createdAt(sort: Desc)], map: "idx_sync_events_store_created")
+  /// db_sql/schema.sql has an expression index:
+  /// idx_sync_events_payload_marketplace ON sync_events ((payload->>'marketplace'))
+  @@map("sync_events")
+}
+
+model CallbackDelivery {
+  id             BigInt             @id @default(autoincrement())
+  eventId        BigInt             @map("event_id")
+  organizationId String             @map("organization_id") @db.Uuid
+  storeId        String             @map("store_id") @db.Uuid
+  targetUrl      String             @map("target_url")
+  status         DeliveryStatusEnum @default(pending)
+  attemptCount   Int                @default(0) @map("attempt_count")
+  nextRetryAt    DateTime?          @map("next_retry_at") @db.Timestamptz(6)
+  lastHttpStatus Int?               @map("last_http_status")
+  lastError      String?            @map("last_error")
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime           @default(now()) @map("updated_at") @db.Timestamptz(6)
+  event          SyncEvent          @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  store          Store              @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, targetUrl], map: "callback_deliveries_unique_event_target")
+  @@index([status, nextRetryAt], map: "idx_callback_deliveries_status_retry")
+  @@index([eventId], map: "idx_callback_deliveries_event")
+  @@map("callback_deliveries")
+}
